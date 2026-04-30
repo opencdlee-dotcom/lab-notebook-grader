@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lab-notebook-grader"
+version = "0.1.0"
+description = "Lab notebook grading engine with 30-pt deduction-based rubric, comment bank, and Canvas integration via Playwright"
+requires-python = ">=3.11"
+authors = [{ name = "C.D. Lee" }]
+dependencies = [
+    "anthropic>=0.40.0",
+    "Pillow>=10.0.0",
+    "PyMuPDF>=1.24.0",
+    "python-dotenv>=1.0.0",
+    "exam-grader @ git+https://github.com/opencdlee-dotcom/exam-grader.git@main",
+    "handwriting-engine @ git+https://github.com/opencdlee-dotcom/handwriting-engine.git@main",
+]
+
+[project.optional-dependencies]
+playwright = ["playwright>=1.40.0"]
+dev = ["pytest>=8.0.0"]
+
+[tool.setuptools.packages.find]
+include = ["notebook_grader*"]
