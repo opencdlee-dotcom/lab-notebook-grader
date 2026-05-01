@@ -385,7 +385,19 @@ def grade_submission_with_claude(
         )
     )
 
-    # Send to API with retry on image processing errors
+    # Send to API with retry on image processing errors.
+    #
+    # Prompt caching: the rubric prompt + GRADING_TOOL schema are identical
+    # across every student in a batch (a function of CriteriaConfig + late).
+    # Marking them with cache_control lets Anthropic cache that prefix on
+    # the first call and re-use it on calls 2..N at ~10% input-token cost.
+    # The student-varying images stay in the user message, so they aren't
+    # cached. The system block + tools form the cacheable prefix.
+    cached_tool = {**GRADING_TOOL, "cache_control": {"type": "ephemeral"}}
+    cached_system = [
+        {"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}
+    ]
+
     max_retries = 2
     response = None
     for attempt in range(max_retries + 1):
@@ -393,15 +405,13 @@ def grade_submission_with_claude(
             response = client.messages.create(
                 model=model,
                 max_tokens=4096,
-                tools=[GRADING_TOOL],
+                system=cached_system,
+                tools=[cached_tool],
                 tool_choice={"type": "any"},
                 messages=[
                     {
                         "role": "user",
-                        "content": [
-                            *image_blocks,
-                            {"type": "text", "text": prompt},
-                        ],
+                        "content": image_blocks,
                     }
                 ],
             )
