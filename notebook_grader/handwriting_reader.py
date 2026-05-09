@@ -442,6 +442,25 @@ def grade_submission_with_claude(
     if response is None:
         return blank_result
 
+    # Cache-hit telemetry. response.usage exposes cache_creation_input_tokens
+    # (tokens written to the cache on this call) and cache_read_input_tokens
+    # (tokens served from a cached prefix). On call 1 of a batch we expect
+    # creation > 0, read = 0; on calls 2..N within the 5-min TTL we expect
+    # creation = 0, read > 0 (~ the rubric+tool size). Logged at INFO so a
+    # caller running with -v can sanity-check that the perf wins are real
+    # without parsing the API response themselves.
+    usage = getattr(response, "usage", None)
+    if usage is not None:
+        cache_create = getattr(usage, "cache_creation_input_tokens", 0) or 0
+        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+        input_tokens = getattr(usage, "input_tokens", 0) or 0
+        output_tokens = getattr(usage, "output_tokens", 0) or 0
+        logger.info(
+            "[%s] tokens: in=%d out=%d cache_write=%d cache_read=%d",
+            student_name or "(unnamed)",
+            input_tokens, output_tokens, cache_create, cache_read,
+        )
+
     if progress_callback:
         progress_callback("Parsing Claude's response...")
 
