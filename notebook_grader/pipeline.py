@@ -14,7 +14,6 @@ import tempfile
 from grader.pdf_reader import (
     cleanup_images,
     convert_pdf,
-    detect_and_fix_orientation,
     get_page_count,
 )
 from grader.image_optimizer import get_adaptive_settings
@@ -41,17 +40,21 @@ from .recovery import (
 logger = logging.getLogger(__name__)
 
 
-def _build_pages(image_paths: list[str]) -> list[PageInfo]:
-    """Wrap a list of converted image paths into PageInfo objects."""
+def _build_pages(page_entries: list[dict]) -> list[PageInfo]:
+    """Wrap converted-page entries from convert_pdf into PageInfo objects.
+
+    handwriting_engine.pdf.convert_pdf returns dicts with
+    {page_number, path, original_rotation, auto_corrected} and has
+    already corrected page orientation in place.
+    """
     pages: list[PageInfo] = []
-    for i, path in enumerate(image_paths, start=1):
-        rotated_path, original_rotation, was_rotated = detect_and_fix_orientation(path)
+    for entry in page_entries:
         pages.append(
             PageInfo(
-                page_number=i,
-                image_path=rotated_path or path,
-                was_auto_rotated=was_rotated,
-                original_rotation=original_rotation,
+                page_number=entry["page_number"],
+                image_path=entry["path"],
+                was_auto_rotated=bool(entry.get("auto_corrected", False)),
+                original_rotation=int(entry.get("original_rotation") or 0),
             )
         )
     return pages
@@ -112,6 +115,87 @@ def _grade_pages(
     )
 
 
+def _grade_is_confident(result: GradeResult) -> bool:
+    """Heuristic: does the first-tier grade look trustworthy?
+
+    Returns False when the grader itself signalled trouble (formatting
+    notes, pages flagged for review, blank submission) or when the score
+    landed in a borderline band where small misreads change the outcome
+    (11–26 / 30, i.e. neither clearly passing nor clearly failing).
+
+    Borderline-band rationale: clear-cut grades (≥27 or ≤10) are rarely
+    flipped by a stronger model — Haiku already saw the obvious signal.
+    The middle band is where misread digits, missed deductions, and
+    ambiguous handwriting actually move the score, and that's where
+    paying for Sonnet is worth it.
+    """
+    if (result.formatting_notes or "").strip():
+        return False
+    if result.pages_flagged_for_review:
+        return False
+    if getattr(result, "is_blank", False):
+        return False
+    score = float(getattr(result, "score", 0) or 0)
+    if 11.0 <= score <= 26.0:
+        return False
+    return True
+
+
+def _grade_with_tier(
+    pages: list[PageInfo],
+    *,
+    api_key: str,
+    criteria: CriteriaConfig,
+    student_name: str,
+    late: bool,
+    model: str,
+    tier_escalate_model: str | None,
+    progress_callback,
+) -> tuple[GradeResult, str]:
+    """Run ``model`` first; escalate to ``tier_escalate_model`` only when
+    confidence is low. Returns (result, effective_model) so downstream
+    recovery / idea-forge sub-passes can reuse the same tier.
+    """
+    first = _grade_pages(
+        pages,
+        api_key=api_key,
+        criteria=criteria,
+        student_name=student_name,
+        late=late,
+        model=model,
+        progress_callback=progress_callback,
+    )
+    if not tier_escalate_model or tier_escalate_model == model:
+        return first, model
+    if _grade_is_confident(first):
+        logger.info(
+            "Tier-1 grade confident (%s, score=%.1f) — skipping escalation to %s.",
+            model, float(getattr(first, "score", 0) or 0), tier_escalate_model,
+        )
+        return first, model
+    if progress_callback:
+        progress_callback(
+            f"Tier-1 ({model}) low-confidence — escalating to {tier_escalate_model}..."
+        )
+    logger.info(
+        "Escalating from %s to %s for %s (score=%.1f, flagged=%d, notes=%r)",
+        model, tier_escalate_model, student_name or "(unnamed)",
+        float(getattr(first, "score", 0) or 0),
+        len(first.pages_flagged_for_review or []),
+        first.formatting_notes,
+    )
+    second = _grade_pages(
+        pages,
+        api_key=api_key,
+        criteria=criteria,
+        student_name=student_name,
+        late=late,
+        model=tier_escalate_model,
+        progress_callback=progress_callback,
+    )
+    return second, tier_escalate_model
+
+
 def grade_pdf(
     pdf_path: str,
     api_key: str,
@@ -120,11 +204,20 @@ def grade_pdf(
     late: bool = False,
     model: str = "claude-sonnet-4-20250514",
     progress_callback=None,
+    tier_escalate_model: str | None = None,
 ) -> GradeResult:
     """Convert ``pdf_path`` to page images and grade with the lab-notebook engine.
 
     The image directory is created in the system tempdir and cleaned up
     after the call returns (success or failure).
+
+    Tiered grading: when ``tier_escalate_model`` is set, ``model`` runs
+    first and the result is only re-run on ``tier_escalate_model`` when
+    confidence is low (see ``_grade_is_confident``). Set
+    ``model="claude-haiku-4-5-20251001"`` and
+    ``tier_escalate_model="claude-sonnet-4-5-20250929"`` to grade most
+    submissions cheaply on Haiku and only pay for Sonnet on borderline
+    or flagged ones.
     """
     if not os.path.exists(pdf_path):
         raise FileNotFoundError(pdf_path)
@@ -160,14 +253,20 @@ def grade_pdf(
             progress_callback(f"Converted {len(pages)} pages, sending to Claude...")
 
         # _grade_pages handles chunking + merging when pages exceed the
-        # threshold (see chunking.DEFAULT_CHUNK_THRESHOLD).
-        first_pass = _grade_pages(
+        # threshold. _grade_with_tier wraps that with a Haiku-first /
+        # confidence-gated escalation when tier_escalate_model is set;
+        # when it isn't, behaviour is identical to a direct _grade_pages
+        # call. effective_model is the tier the first-pass actually used,
+        # so recovery / idea-forge stay on the same tier instead of
+        # silently falling back to the cheap one.
+        first_pass, effective_model = _grade_with_tier(
             pages,
             api_key=api_key,
             criteria=criteria,
             student_name=student_name,
             late=late,
             model=model,
+            tier_escalate_model=tier_escalate_model,
             progress_callback=progress_callback,
         )
 
@@ -198,7 +297,7 @@ def grade_pdf(
                 criteria=criteria,
                 student_name=student_name,
                 late=late,
-                model=model,
+                model=effective_model,
                 progress_callback=progress_callback,
             )
 
@@ -232,7 +331,7 @@ def grade_pdf(
                 original_grade=result,
                 criteria=criteria,
                 student_name=student_name,
-                model=model,
+                model=effective_model,
             )
             if alt is not None and alt.score > result.score:
                 result = alt
