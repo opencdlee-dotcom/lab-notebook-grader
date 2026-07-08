@@ -202,7 +202,7 @@ def grade_pdf(
     criteria: CriteriaConfig | None = None,
     student_name: str = "",
     late: bool = False,
-    model: str = "claude-sonnet-4-20250514",
+    model: str = "claude-sonnet-5",
     progress_callback=None,
     tier_escalate_model: str | None = None,
 ) -> GradeResult:

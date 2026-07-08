@@ -345,7 +345,7 @@ def grade_submission_with_claude(
     student_name: str = "",
     late: bool = False,
     profile_prompt_addendum: str = "",
-    model: str = "claude-sonnet-4-20250514",
+    model: str = "claude-sonnet-5",
     progress_callback=None,
 ) -> GradeResult:
     """
@@ -353,14 +353,13 @@ def grade_submission_with_claude(
 
     Uses structured output (tool_choice="any") so Claude returns a typed
     JSON schema instead of free text. This eliminates parsing failures.
+
+    When ``api_key`` is empty, dispatches to Playwright (preferred — uses
+    the user's logged-in claude.ai session, no key, no CLI quota) and
+    falls back to the ``claude`` CLI. Construction of the Anthropic
+    client is deferred until we actually need the SDK so the SDK's
+    "api_key required" check doesn't fire on the no-key path.
     """
-    import anthropic
-
-    client = anthropic.Anthropic(api_key=api_key)
-
-    # Build image content blocks with validation and auto-resize
-    image_blocks = _build_image_blocks(pages, progress_callback=progress_callback)
-
     blank_result = GradeResult(
         student_name=student_name,
         score=0,
@@ -368,13 +367,17 @@ def grade_submission_with_claude(
         comment=COMMENT_BANK["BLANK"],
     )
 
+    # Build image content blocks first — the readability filter applies
+    # to every dispatch path (SDK / Playwright / CLI). If nothing
+    # survives, return early without touching any backend.
+    image_blocks = _build_image_blocks(pages, progress_callback=progress_callback)
     if not image_blocks:
         return blank_result
 
     if progress_callback:
         progress_callback("Sending pages to Claude for grading...")
 
-    # Combined survey + grading prompt
+    # Combined survey + grading prompt — shared across all dispatch paths.
     prompt = (
         build_survey_prompt(pages, criteria)
         + "\n\n---\n\n"
@@ -384,6 +387,62 @@ def grade_submission_with_claude(
             profile_prompt_addendum=profile_prompt_addendum,
         )
     )
+
+    # ── No-key dispatch: Playwright → CLI ─────────────────────────────
+    # Hub passes api_key="" when the user has a logged-in claude.ai
+    # session or `claude` CLI on PATH; both bypass the SDK entirely.
+    if not api_key:
+        tool_input: Optional[dict] = None
+
+        from .playwright_grader import (
+            grade_via_playwright,
+            is_playwright_grader_available,
+        )
+
+        if is_playwright_grader_available():
+            try:
+                tool_input = grade_via_playwright(
+                    pages=pages,
+                    prompt=prompt,
+                    schema=GRADING_TOOL["input_schema"],
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Playwright grading failed (%s) — falling back to CLI",
+                    exc,
+                )
+                tool_input = None
+
+        if tool_input is None:
+            from .claude_cli import grade_via_cli, is_claude_cli_available
+
+            if not is_claude_cli_available():
+                raise RuntimeError(
+                    "No api_key, Playwright unavailable, and `claude` CLI "
+                    "not on PATH — no grading backend reachable."
+                )
+            cli_model = "sonnet"
+            if model and "haiku" in model.lower():
+                cli_model = "haiku"
+            elif model and "opus" in model.lower():
+                cli_model = "opus"
+            tool_input = grade_via_cli(
+                pages=pages,
+                prompt=prompt,
+                schema=GRADING_TOOL["input_schema"],
+                model=cli_model,
+            )
+
+        if tool_input is None:
+            return blank_result
+        return _build_grade_from_tool_input(
+            tool_input, criteria, student_name, late
+        )
+
+    # ── SDK path (api_key provided) ───────────────────────────────────
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=api_key)
 
     # Send to API with retry on image processing errors.
     #
@@ -405,6 +464,10 @@ def grade_submission_with_claude(
             response = client.messages.create(
                 model=model,
                 max_tokens=4096,
+                # Thinking explicitly off: Sonnet 5 defaults to adaptive
+                # thinking when the field is omitted, which would change
+                # grading behavior and eat the 4096-token budget.
+                thinking={"type": "disabled"},
                 system=cached_system,
                 tools=[cached_tool],
                 tool_choice={"type": "any"},

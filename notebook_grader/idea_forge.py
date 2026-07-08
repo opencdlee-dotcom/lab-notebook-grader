@@ -184,7 +184,7 @@ def brainstorm_alternative_grade(
     original_grade: GradeResult,
     criteria: CriteriaConfig,
     student_name: str = "",
-    model: str = "claude-sonnet-4-20250514",
+    model: str = "claude-sonnet-5",
 ) -> GradeResult | None:
     """Run a single idea-forge brainstorm + regrade pass.
 
@@ -289,6 +289,10 @@ def brainstorm_alternative_grade(
             # Slightly larger budget than the standard pass — the model
             # is also writing brainstorm text before tool-calling.
             max_tokens=6144,
+            # Thinking explicitly off: Sonnet 5 defaults to adaptive
+            # thinking when omitted; the brainstorm-aloud pattern below
+            # already provides the deliberation this pass needs.
+            thinking={"type": "disabled"},
             tools=[GRADING_TOOL],
             # tool_choice="auto" lets the model think in plain text
             # during phases 1-2 and only call the tool in phase 3.
