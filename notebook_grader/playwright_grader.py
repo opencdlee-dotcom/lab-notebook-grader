@@ -103,13 +103,6 @@ def grade_via_playwright(
         RuntimeError: Playwright unavailable, login required, or the
             response could not be parsed as JSON.
     """
-    try:
-        from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
-    except ImportError as exc:
-        raise RuntimeError(
-            "Playwright is not installed. `pip install playwright && playwright install chromium`"
-        ) from exc
-
     image_paths: list[str] = []
     for p in pages:
         raw = getattr(p, "enhanced_path", None) or getattr(p, "image_path", None)
@@ -122,6 +115,68 @@ def grade_via_playwright(
         raise RuntimeError("grade_via_playwright: no readable page images supplied")
 
     full_prompt = _build_browser_prompt(prompt, schema)
+    response_text = _run_browser_grade(
+        image_paths,
+        full_prompt,
+        timeout_ms=timeout_ms,
+        progress_callback=progress_callback,
+    )
+    return _extract_json(response_text)
+
+
+def grade_text_via_playwright(
+    image_paths: list[str],
+    prompt: str,
+    timeout_ms: int = _DEFAULT_TIMEOUT_MS,
+    progress_callback=None,
+) -> str:
+    """Drive claude.ai with image files + a self-contained prompt; return raw text.
+
+    Lower-level primitive used by graders that already format their own
+    JSON-output instructions (e.g. exam-grader) and don't need this module
+    to wrap the prompt with a schema enforcer. Same browser session as
+    ``grade_via_playwright`` — they share ``_BROWSER_DATA_DIR``.
+
+    Args:
+        image_paths: absolute paths to image files to upload.
+        prompt: the full text to send. Must include any output-format
+            instructions itself; this function does not wrap the prompt.
+        timeout_ms: per-action Playwright timeout.
+        progress_callback: optional ``callable(str)``.
+
+    Returns:
+        The raw assistant response text (no JSON parsing).
+    """
+    paths: list[str] = []
+    for raw in image_paths:
+        path = Path(raw).resolve()
+        if path.exists():
+            paths.append(str(path))
+    if not paths:
+        raise RuntimeError("grade_text_via_playwright: no readable page images supplied")
+
+    return _run_browser_grade(
+        paths,
+        prompt,
+        timeout_ms=timeout_ms,
+        progress_callback=progress_callback,
+    )
+
+
+def _run_browser_grade(
+    image_paths: list[str],
+    full_prompt: str,
+    *,
+    timeout_ms: int,
+    progress_callback,
+) -> str:
+    """Shared browser-driving core. Returns the raw assistant response text."""
+    try:
+        from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Playwright is not installed. `pip install playwright && playwright install chromium`"
+        ) from exc
 
     os.makedirs(_BROWSER_DATA_DIR, exist_ok=True)
 
@@ -168,9 +223,7 @@ def grade_via_playwright(
             if progress_callback:
                 progress_callback("Waiting for Claude's response...")
 
-            response_text = _wait_for_response(page, timeout_ms)
-
-            return _extract_json(response_text)
+            return _wait_for_response(page, timeout_ms)
         finally:
             try:
                 ctx.close()

@@ -153,6 +153,110 @@ def grade_via_cli(
     return _parse_cli_output(result.stdout)
 
 
+def grade_text_via_cli(
+    image_paths: list[str],
+    prompt: str,
+    model: str = DEFAULT_MODEL,
+    timeout_s: int = DEFAULT_TIMEOUT_S,
+    progress_callback=None,
+) -> str:
+    """Run ``claude -p`` over images and return the raw text response.
+
+    Lower-level primitive for graders that already format their own JSON
+    instructions (e.g. exam-grader). Unlike ``grade_via_cli`` this does
+    not pass ``--json-schema`` — Claude's response is returned verbatim
+    so the caller can parse it however it likes.
+
+    Args:
+        image_paths: absolute paths to page images.
+        prompt: the full grading prompt. Must include any required
+            output-format instructions; we do not wrap it.
+        model: passed to ``--model`` (alias or full ID).
+        timeout_s: subprocess timeout in seconds.
+        progress_callback: optional ``callable(str)`` for status updates.
+
+    Returns:
+        The text returned in the ``result`` field of the CLI JSON wrapper.
+
+    Raises:
+        RuntimeError: CLI not on PATH, non-zero exit, or empty output.
+        subprocess.TimeoutExpired: call exceeded ``timeout_s``.
+    """
+    cmd_path = _resolve_claude_cmd()
+
+    resolved_paths: list[str] = []
+    add_dirs: set[str] = set()
+    for raw in image_paths:
+        path = Path(raw).resolve()
+        if not path.exists():
+            logger.warning("CLI grader: skipping missing page %s", path)
+            continue
+        resolved_paths.append(str(path))
+        add_dirs.add(str(path.parent))
+
+    if not resolved_paths:
+        raise RuntimeError("grade_text_via_cli: no readable page images supplied")
+
+    image_list = "\n".join(
+        f"- Page {i + 1}: {path}" for i, path in enumerate(resolved_paths)
+    )
+    full_prompt = (
+        "The student submission pages are saved as image files at these "
+        "paths:\n\n"
+        f"{image_list}\n\n"
+        "Use the Read tool to view each page image, then follow the "
+        "grading instructions below.\n\n"
+        f"{prompt}"
+    )
+
+    cmd = [
+        cmd_path,
+        "-p",
+        "--model", model,
+        "--output-format", "json",
+        "--tools", "Read",
+        "--permission-mode", "bypassPermissions",
+    ]
+    for d in sorted(add_dirs):
+        cmd.extend(["--add-dir", d])
+    cmd.append(full_prompt)
+
+    if progress_callback:
+        progress_callback(f"Invoking claude CLI ({len(resolved_paths)} pages)...")
+
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout_s, env=env,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"claude CLI exited {result.returncode}: "
+            f"{(result.stderr or result.stdout)[:1000]}"
+        )
+
+    text = result.stdout.strip()
+    if not text:
+        raise RuntimeError("claude CLI produced empty stdout")
+    try:
+        wrapper = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"claude CLI returned non-JSON wrapper: {text[:500]}"
+        ) from exc
+    if isinstance(wrapper, dict) and wrapper.get("is_error"):
+        raise RuntimeError(
+            f"claude CLI reported error: {wrapper.get('result') or wrapper}"
+        )
+    raw_result = wrapper.get("result") if isinstance(wrapper, dict) else None
+    if not isinstance(raw_result, str) or not raw_result.strip():
+        raise RuntimeError(
+            "claude CLI returned no text in 'result' field. "
+            f"Wrapper keys: {list(wrapper.keys()) if isinstance(wrapper, dict) else type(wrapper)}"
+        )
+    return raw_result
+
+
 def _parse_cli_output(stdout: str) -> dict[str, Any]:
     """Pull structured output from ``claude -p --output-format json``.
 
